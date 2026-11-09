@@ -12,6 +12,11 @@ extension Notification.Name {
 @MainActor
 enum PersistenceSafety {
     static func save(_ context: ModelContext, operation: String = "Saving changes") -> Bool {
+        #if os(iOS) || os(macOS)
+        let spotlightChanges = SpotlightIndexer.Changes(
+            models: context.insertedModelsArray + context.changedModelsArray + context.deletedModelsArray
+        )
+        #endif
         let didSave = attempt(operation: operation, save: { try context.save() }) { message in
             print("[Persistence] \(message)")
             NotificationCenter.default.post(
@@ -29,7 +34,7 @@ enum PersistenceSafety {
         }
         #endif
         #if os(iOS) || os(macOS)
-        if didSave { SpotlightIndexer.shared.schedule(context: context) }
+        if didSave { SpotlightIndexer.shared.schedule(context: context, changes: spotlightChanges) }
         #endif
         return didSave
     }

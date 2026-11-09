@@ -228,6 +228,7 @@ struct SettingsView: View {
     @AppStorage("liveActivitiesEnabled") private var liveActivitiesEnabled: Bool = true
     @AppStorage("soundEffectsEnabled") private var soundEffectsEnabled: Bool = true
     @AppStorage("notificationsEnabled") private var notificationsEnabled: Bool = false
+    @AppStorage("spotlightIndexingEnabled") private var spotlightIndexingEnabled: Bool = true
     @AppStorage("dayStartHour") private var dayStartHour: Int = 6
     @AppStorage("dayStartMinute") private var dayStartMinute: Int = 0
     @AppStorage("weekStartDay") private var weekStartDay: String = "Monday"
@@ -357,6 +358,14 @@ struct SettingsView: View {
                         #endif
 
                         MinimalistToggle(isOn: $showHabits, label: "Show Habits Bar".localized)
+                        MinimalistToggle(isOn: $spotlightIndexingEnabled, label: "Search Interval in Spotlight".localized)
+                            .onChange(of: spotlightIndexingEnabled) { _, enabled in
+                                if enabled {
+                                    SpotlightIndexer.shared.schedule(context: modelContext)
+                                } else {
+                                    SpotlightIndexer.shared.clear()
+                                }
+                            }
                         MinimalistToggle(isOn: $soundEffectsEnabled, label: "Sound Effects".localized)
                         #if os(iOS)
                         MinimalistToggle(

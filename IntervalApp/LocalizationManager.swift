@@ -574,6 +574,11 @@ class LocalizationManager: ObservableObject {
             .spanish: "Mostrar barra de hábitos", .portuguese: "Mostrar barra de hábitos", .italian: "Mostra barra delle abitudini",
             .arabic: "إظهار شريط العادات", .chinese: "显示习惯栏", .japanese: "習慣バーを表示", .korean: "습관 바 표시"
         ],
+        "Search Interval in Spotlight": [
+            .english: "Search Interval in Spotlight", .german: "Interval in Spotlight durchsuchen", .french: "Rechercher Interval dans Spotlight",
+            .spanish: "Buscar Interval en Spotlight", .portuguese: "Pesquisar Interval no Spotlight", .italian: "Cerca Interval in Spotlight",
+            .arabic: "البحث في Interval باستخدام Spotlight", .chinese: "在 Spotlight 中搜索 Interval", .japanese: "SpotlightでIntervalを検索", .korean: "Spotlight에서 Interval 검색"
+        ],
         "Sound Effects": [
             .english: "Sound Effects", .german: "Soundeffekte", .french: "Effets sonores",
             .spanish: "Efectos de sonido", .portuguese: "Efeitos sonoros", .italian: "Effetti sonori",
