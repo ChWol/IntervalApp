@@ -6,7 +6,7 @@ struct HourProgressView: View {
     @State private var currentDate: Date = Date()
     @Environment(\.colorScheme) private var colorScheme
     
-    private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    @State private var timer: Timer?
     
     private var calendar: Calendar { Calendar.current }
     
@@ -22,13 +22,8 @@ struct HourProgressView: View {
         calendar.component(.minute, from: currentDate)
     }
     
-    private var secondOfMinute: Int {
-        calendar.component(.second, from: currentDate)
-    }
-    
     private var progress: Double {
-        let totalSeconds = Double(minuteOfHour * 60 + secondOfMinute)
-        return min(1.0, max(0.0, totalSeconds / 3600.0))
+        min(1.0, max(0.0, Double(minuteOfHour) / 60.0))
     }
     
     private var remainingMinutes: Int {
@@ -98,8 +93,20 @@ struct HourProgressView: View {
             .frame(height: 6)
         }
         .padding(.vertical, 4)
-        .onReceive(timer) { newDate in
-            currentDate = newDate
+        .onAppear {
+            currentDate = Date()
+            let nextMinute = calendar.nextDate(after: currentDate, matching: DateComponents(second: 0), matchingPolicy: .nextTime) ?? currentDate.addingTimeInterval(60)
+            let minuteTimer = Timer(fire: nextMinute, interval: 60, repeats: true) { _ in
+                currentDate = Date()
+            }
+            minuteTimer.tolerance = 0.5
+            timer?.invalidate()
+            timer = minuteTimer
+            RunLoop.main.add(minuteTimer, forMode: .common)
+        }
+        .onDisappear {
+            timer?.invalidate()
+            timer = nil
         }
     }
 }

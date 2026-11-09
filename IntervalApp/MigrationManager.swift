@@ -29,6 +29,9 @@ class MigrationManager: ObservableObject {
     }
     
     private var cancellables = Set<AnyCancellable>()
+    private var hourTimer: AnyCancellable?
+    private var scheduledDayStartHour: Int?
+    private var scheduledDayStartMinute: Int?
     private var isFirstHourAfterDayMigration = false
     private var modelContext: ModelContext?
     /// Local transition markers must never bleed between accounts on a shared device.
@@ -228,6 +231,7 @@ class MigrationManager: ObservableObject {
         self.accountId = SupabaseSyncManager.shared.userId
         remoteStateReady = accountId == nil
         cancellables.removeAll()
+        hourTimer?.cancel()
         migrateLegacyMarkersToCurrentAccountIfNeeded()
         
         // Initial setup for first install
@@ -243,38 +247,42 @@ class MigrationManager: ObservableObject {
         // Check migrations on launch
         checkMigrations()
         
-        // 1. Regular 10-second check
-        Timer.publish(every: 10.0, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
-                self?.checkMigrations()
-            }
-            .store(in: &cancellables)
-        
-        // 2. React when Supabase sync finishes pulling fresh remote tasks/habits
+        // React when Supabase sync finishes pulling fresh remote tasks/habits.
         NotificationCenter.default.publisher(for: .syncMigrationMarkersDidComplete)
             .sink { [weak self] _ in
                 self?.remoteStateReady = true
                 self?.checkMigrations()
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .sink { [weak self] _ in
+                guard let self,
+                      self.scheduledDayStartHour != self.dayStartHour || self.scheduledDayStartMinute != self.dayStartMinute else { return }
+                self.scheduleNextHourTimer()
+                self.checkMigrations()
+            }
+            .store(in: &cancellables)
             
-        // 3. System calendar and clock notifications
+        // Recheck and reschedule after sleep or a change to the wall clock.
         #if os(macOS)
-        NotificationCenter.default.publisher(for: NSWorkspace.didWakeNotification)
-            .sink { [weak self] _ in self?.checkMigrations() }
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in self?.clockOrWakeChanged() }
             .store(in: &cancellables)
         
         NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
-            .sink { [weak self] _ in self?.checkMigrations() }
+            .sink { [weak self] _ in self?.clockOrWakeChanged() }
             .store(in: &cancellables)
         
         NotificationCenter.default.publisher(for: .NSSystemClockDidChange)
-            .sink { [weak self] _ in self?.checkMigrations() }
+            .sink { [weak self] _ in self?.clockOrWakeChanged() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSNotification.Name.NSSystemTimeZoneDidChange)
+            .sink { [weak self] _ in self?.clockOrWakeChanged() }
             .store(in: &cancellables)
         #elseif os(iOS)
         NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)
-            .sink { [weak self] _ in self?.checkMigrations() }
+            .sink { [weak self] _ in self?.clockOrWakeChanged() }
             .store(in: &cancellables)
         #endif
         
@@ -297,20 +305,33 @@ class MigrationManager: ObservableObject {
     }
     
     private func scheduleNextHourTimer() {
+        hourTimer?.cancel()
         let now = Date()
         let cal = Calendar.current
         guard let nextHour = cal.nextDate(after: now, matching: DateComponents(minute: 0, second: 0), matchingPolicy: .nextTime) else { return }
+        let startHour = dayStartHour
+        let startMinute = dayStartMinute
+        scheduledDayStartHour = startHour
+        scheduledDayStartMinute = startMinute
+        let nextDayStart = cal.nextDate(after: now, matching: DateComponents(hour: startHour, minute: startMinute, second: 0), matchingPolicy: .nextTime)
+        let nextBoundary = nextDayStart.map { min($0, nextHour) } ?? nextHour
+        let interval = max(1.0, nextBoundary.timeIntervalSince(now))
         
-        let interval = max(1.0, nextHour.timeIntervalSince(now))
-        
-        Just(())
+        hourTimer = Just(())
             .delay(for: .seconds(interval), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self = self else { return }
                 self.checkMigrations()
                 self.scheduleNextHourTimer()
             }
-            .store(in: &cancellables)
+    }
+
+    private func clockOrWakeChanged() {
+        for formatter in [Self.hourFormatter, Self.dayFormatter, Self.monthFormatter, Self.yearFormatter] {
+            formatter.timeZone = .current
+        }
+        checkMigrations()
+        scheduleNextHourTimer()
     }
     
     func checkMigrations() {

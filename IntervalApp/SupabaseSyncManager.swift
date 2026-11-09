@@ -226,7 +226,7 @@ class SupabaseSyncManager: ObservableObject {
         static let refresh = "supabase-refresh-token"
     }
     
-    private let pollInterval: TimeInterval = 10
+    private let pollInterval: TimeInterval = 120
     private let debounceDelay: TimeInterval = 0.6
     /// Server rows are read in pages: PostgREST caps an unbounded select at 1000 rows.
     private let pageSize = 500
