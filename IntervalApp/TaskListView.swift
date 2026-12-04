@@ -109,7 +109,7 @@ struct TaskListView: View {
                             delegate: TaskListInsertionDropDelegate(listTitle: title, index: tasks.count, context: modelContext))
             }
             
-            if tasks.isEmpty && !shouldShowHabitPlaceholder {
+            if tasks.isEmpty && (!shouldShowHabitPlaceholder || focusedTaskId == "NEW_\(title)") {
                 TaskRowView(task: TaskItem(text: "", intervalType: title), fontSize: fontSize, isNew: true, listTitle: title, focusedTaskId: $focusedTaskId)
             }
             

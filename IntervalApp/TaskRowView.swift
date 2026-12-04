@@ -479,8 +479,10 @@ struct TaskRowView: View {
             }
         }
         .onDisappear {
-            // Flush any pending text edits immediately when scrolling off-screen
-            if !isNew && text != task.text {
+            if isNew {
+                // A drop can replace the empty-list editor before it loses focus.
+                saveTask()
+            } else if text != task.text {
                 let trimmed = text.trimmingCharacters(in: .whitespaces)
                 if !trimmed.isEmpty {
                     task.text = trimmed
