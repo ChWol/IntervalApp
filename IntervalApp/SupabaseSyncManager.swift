@@ -770,8 +770,10 @@ class SupabaseSyncManager: ObservableObject {
         }
         onboardingCompletedForAccount = false
         onboardingCompletionPending = false
-        ledger.removeAll()
-        persistLedger()
+        if transition == .freshLogin {
+            ledger.removeAll()
+            persistLedger()
+        }
         missingTaskIds.removeAll()
         missingHabitIds.removeAll()
         missingScratchpadListIds.removeAll()
@@ -786,10 +788,11 @@ class SupabaseSyncManager: ObservableObject {
         let shouldRestartAfterReauthentication = reauthenticationRequired
         reauthenticationRequired = false
         
-        if (transition == .freshLogin || shouldRestartAfterReauthentication), let ctx = modelContext {
-            startSync(context: ctx)
-            Task { @MainActor in
-                _ = await self.runSyncCycle(force: true)
+        if let ctx = modelContext {
+            if transition == .freshLogin || shouldRestartAfterReauthentication || !isSyncLoopRunning {
+                startSync(context: ctx)
+            } else {
+                push()
             }
         }
         return true
@@ -1077,8 +1080,8 @@ class SupabaseSyncManager: ObservableObject {
             }
         }
         
-        let pulled = await pullFromSupabase(expectedSession: generation)
-        guard pulled, generation == sessionGeneration else { return false }
+        guard let taskSnapshot = await pullFromSupabase(expectedSession: generation),
+              generation == sessionGeneration else { return false }
         await MigrationManager.shared.publishPendingMarkers()
         guard generation == sessionGeneration else { return false }
         if onboardingCompletionPending,
@@ -1086,8 +1089,7 @@ class SupabaseSyncManager: ObservableObject {
             onboardingCompletionPending = false
         }
         guard generation == sessionGeneration else { return false }
-        let pushed = await pushToSupabase(expectedSession: generation)
-        return pushed && pulled
+        return await pushToSupabase(expectedSession: generation, taskSnapshot: taskSnapshot)
     }
     
     /// Immediately reconcile and publish (fire and forget).
@@ -1151,7 +1153,7 @@ class SupabaseSyncManager: ObservableObject {
     // MARK: - Push to Supabase
     
     @discardableResult
-    private func pushToSupabase(expectedSession: UUID? = nil) async -> Bool {
+    private func pushToSupabase(expectedSession: UUID? = nil, taskSnapshot: [String: SupabaseTaskDTO] = [:]) async -> Bool {
         let generation = expectedSession ?? sessionGeneration
         if isPushing {
             pendingPushRequested = true
@@ -1167,7 +1169,7 @@ class SupabaseSyncManager: ObservableObject {
             isSyncing = isPulling
             if pendingPushRequested {
                 pendingPushRequested = false
-                Task { @MainActor in _ = await pushToSupabase() }
+                Task { @MainActor in _ = await runSyncCycle(force: true, expectedSession: generation) }
             }
         }
         
@@ -1180,23 +1182,46 @@ class SupabaseSyncManager: ObservableObject {
         var succeeded = await flushTombstones()
         
         // Tasks
-        let tasks = pushableTasks(context: context)
-        for chunk in tasks.filter({ needsPush($0) }).chunked(into: upsertBatchSize) {
-            // Capture the stamps before awaiting: an edit made while the request is in flight
-            // must leave the row dirty so that the edit is published by the next push.
+        let tasks = pushableTasks(context: context).filter { needsPush($0) }
+        let existingTasks = tasks.filter { taskSnapshot[$0.id] != nil }
+        let newTasks = tasks.filter { taskSnapshot[$0.id] == nil && $0.syncedAt == nil }
+        // A previously synced row missing from the snapshot may have been deleted remotely.
+        // Leave an offline edit pending rather than recreate the task or discard the edit.
+        if existingTasks.count + newTasks.count != tasks.count {
+            succeeded = false
+        }
+        for task in existingTasks {
+            guard !task.isDeleted, generation == sessionGeneration,
+                  let remote = taskSnapshot[task.id] else { continue }
+            let id = task.id
+            let stamp = task.updatedAt
+            let payload = taskPayload(task, uid: uid)
+            if let accepted = await writeTasks([payload], replacing: remote),
+               accepted.contains(id), generation == sessionGeneration {
+                if !task.isDeleted { task.syncedAt = stamp }
+            } else {
+                succeeded = false
+            }
+        }
+        for batch in newTasks.chunked(into: upsertBatchSize) {
+            guard generation == sessionGeneration else { return false }
+            let chunk = batch.filter { !$0.isDeleted }
+            let ids = chunk.map { $0.id }
             let stamps = chunk.map { $0.updatedAt }
             let payload = chunk.map { taskPayload($0, uid: uid) }
-            guard await upsert(table: SyncTable.tasks, payload: payload) else {
+            guard let accepted = await writeTasks(payload), generation == sessionGeneration else {
                 succeeded = false
                 break
             }
-            for (index, task) in chunk.enumerated() {
-                if !task.isDeleted {
+            for (index, task) in chunk.enumerated() where !task.isDeleted {
+                if accepted.contains(ids[index]) {
                     task.syncedAt = stamps[index]
+                } else {
+                    succeeded = false
                 }
             }
         }
-        
+
         // Habits
         let habits = pushableHabits(context: context)
         for chunk in habits.filter({ needsPush($0) || (habitHistoryBackfillNeeded && $0.completionHistoryJSON != "[]") }).chunked(into: upsertBatchSize) {
@@ -1426,14 +1451,14 @@ class SupabaseSyncManager: ObservableObject {
     // MARK: - Pull from Supabase
     
     @discardableResult
-    private func pullFromSupabase(expectedSession: UUID? = nil) async -> Bool {
+    private func pullFromSupabase(expectedSession: UUID? = nil) async -> [String: SupabaseTaskDTO]? {
         let generation = expectedSession ?? sessionGeneration
         if isPulling {
             pendingPullRequested = true
-            return false
+            return nil
         }
         guard isAuthenticated, generation == sessionGeneration,
-              let context = modelContext, let uid = userId else { return false }
+              let context = modelContext, let uid = userId else { return nil }
         
         isPulling = true
         isSyncing = true
@@ -1455,9 +1480,9 @@ class SupabaseSyncManager: ObservableObject {
               let remoteScratchpadLists: [SupabaseScratchpadListDTO] = await fetchAll(table: SyncTable.scratchpadLists, uid: uid, filterByUserId: false),
               let remoteScratchpadItems: [SupabaseScratchpadItemDTO] = await fetchAll(table: SyncTable.scratchpadItems, uid: uid, filterByUserId: false) else {
             backoff.recordFailure()
-            return false
+            return nil
         }
-        guard generation == sessionGeneration, userId == uid, isAuthenticated else { return false }
+        guard generation == sessionGeneration, userId == uid, isAuthenticated else { return nil }
         
         _ = mergeRemoteTasks(remoteTasks, context: context, uid: uid)
         _ = mergeRemoteHabits(remoteHabits, context: context, uid: uid)
@@ -1476,7 +1501,7 @@ class SupabaseSyncManager: ObservableObject {
         
         guard persist(context) else {
             backoff.recordFailure()
-            return false
+            return nil
         }
         noteSyncSuccess()
         
@@ -1492,7 +1517,8 @@ class SupabaseSyncManager: ObservableObject {
         NotificationCenter.default.post(name: .syncPullDidComplete, object: nil)
         
         // The enclosing sync cycle publishes any local winner after this merge returns.
-        return true
+        return Dictionary(remoteTasks.filter { $0.user_id == nil || $0.user_id == uid }
+            .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
     
     private func mergeRemoteTasks(_ dtos: [SupabaseTaskDTO], context: ModelContext, uid: String) -> Bool {
@@ -1560,9 +1586,9 @@ class SupabaseSyncManager: ObservableObject {
                     assign(stamp, to: existing, \.updatedAt)
                     assign(Optional(stamp), to: existing, \.syncedAt)
                 case .republishLocal:
-                    // Either the server holds an older copy or its timestamp is unreadable.
-                    // Marking the row unpublished makes the next push send it.
-                    existing.syncedAt = nil
+                    // Keep the last acknowledged version for dirty tasks. A subsequent
+                    // pull uses it to distinguish an unseen completion from a local restore.
+                    if !needsPush(existing) { existing.syncedAt = nil }
                     needsFollowupPush = true
                 case .keepLocalAndPush:
                     needsFollowupPush = true
@@ -1929,6 +1955,59 @@ class SupabaseSyncManager: ObservableObject {
     
     // MARK: - HTTP Helpers (with auto-refresh on 401)
     
+    /// Update only the version we reconciled. A concurrent change or deletion
+    /// leaves an empty result, so the local edit stays dirty for another pull.
+    private func writeTasks(_ payload: [[String: Any]], replacing remote: SupabaseTaskDTO? = nil) async -> Set<String>? {
+        guard !payload.isEmpty else { return [] }
+        guard var components = URLComponents(string: "\(supabaseURL)/rest/v1/\(SyncTable.tasks)") else { return nil }
+        if let remote {
+            components.queryItems = [
+                URLQueryItem(name: "id", value: "eq.\(remote.id)"),
+                URLQueryItem(name: "updated_at", value: remote.updated_at.map { "eq.\($0)" } ?? "is.null"),
+                URLQueryItem(name: "completed", value: remote.completed.map { "eq.\($0)" } ?? "is.null"),
+                URLQueryItem(name: "deleted_at", value: remote.deleted_at.map { "eq.\($0)" } ?? "is.null"),
+                URLQueryItem(name: "select", value: "id")
+            ]
+        } else {
+            components.queryItems = [URLQueryItem(name: "on_conflict", value: "id"), URLQueryItem(name: "select", value: "id")]
+        }
+        // PostgREST interprets a literal plus in query values as a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = remote == nil ? "POST" : "PATCH"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(remote == nil ? "resolution=ignore-duplicates,return=representation" : "return=representation",
+                         forHTTPHeaderField: "Prefer")
+        let body: Any = remote == nil ? payload : payload[0]
+        guard let encoded = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        request.httpBody = encoded
+        guard let (data, response) = await authenticatedRequest(request) else { return nil }
+
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            let error = String(decoding: data, as: UTF8.self)
+            if tasksSupportHabitId, Self.mentionsMissingHabitIdColumn(error) {
+                tasksSupportHabitId = false
+                return await writeTasks(payload.map { $0.filter { $0.key != "habit_id" } }, replacing: remote)
+            }
+            if tasksSupportIntervalEnteredAt, Self.mentionsMissingIntervalEnteredAtColumn(error) {
+                tasksSupportIntervalEnteredAt = false
+                return await writeTasks(payload.map { $0.filter { $0.key != "interval_entered_at" } }, replacing: remote)
+            }
+        }
+
+        guard validate(response: response, data: data, action: "Write tasks") else { return nil }
+        #if DEBUG
+        // Older scripted transports use an empty body to acknowledge successful inserts.
+        if !persistsSessionTokens, remote == nil, data.isEmpty {
+            return Set(payload.compactMap { $0["id"] as? String })
+        }
+        #endif
+        struct AcceptedTask: Decodable { let id: String }
+        guard let rows = try? JSONDecoder().decode([AcceptedTask].self, from: data) else { return nil }
+        return Set(rows.map(\.id))
+    }
+
     private func upsert(table: String, payload: [[String: Any]]) async -> Bool {
         guard !payload.isEmpty else { return true }
         guard var components = URLComponents(string: "\(supabaseURL)/rest/v1/\(table)") else { return false }
@@ -1952,20 +2031,6 @@ class SupabaseSyncManager: ObservableObject {
         
         if let httpResp = response as? HTTPURLResponse, httpResp.statusCode >= 400 {
             let body = String(data: data, encoding: .utf8) ?? ""
-            // A database without the habit link column must not block ordinary task syncing.
-            if table == SyncTable.tasks, tasksSupportHabitId, Self.mentionsMissingHabitIdColumn(body) {
-                print("[Supabase] tasks.habit_id is missing; habit links will stay device-local. Add the column to sync them.")
-                tasksSupportHabitId = false
-                let stripped = payload.map { row in row.filter { $0.key != "habit_id" } }
-                return await upsert(table: table, payload: stripped)
-            }
-            if table == SyncTable.tasks, tasksSupportIntervalEnteredAt,
-               Self.mentionsMissingIntervalEnteredAtColumn(body) {
-                print("[Supabase] tasks.interval_entered_at is missing; interval age falls back to creation time until supabase/add_task_interval_entered_at.sql is applied.")
-                tasksSupportIntervalEnteredAt = false
-                let stripped = payload.map { row in row.filter { $0.key != "interval_entered_at" } }
-                return await upsert(table: table, payload: stripped)
-            }
             if table == SyncTable.habits, habitsSupportCompletionHistory,
                Self.mentionsMissingCompletionHistoryColumn(body) {
                 print("[Supabase] habits.completion_history is missing; habit statistics remain device-local. Add supabase/add_habit_completion_history.sql to sync history.")

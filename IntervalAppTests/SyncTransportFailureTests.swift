@@ -160,6 +160,50 @@ final class SyncTransportFailureTests: XCTestCase {
         XCTAssertEqual(try store.tasks().count, 1)
     }
 
+    func testReturningPhoneCannotOverwriteCompletionCommittedAfterItsPull() async throws {
+        let store = try TestStore()
+        let original = TestTime.now
+        let completed = original.addingTimeInterval(60)
+        let task = store.addTask("Phone edit", id: "shared-task",
+                                 updatedAt: original.addingTimeInterval(120), syncedAt: original)
+        try store.save()
+
+        func snapshot(completedAt: Date?) throws -> Data {
+            var row: [String: Any] = [
+                "id": task.id, "text": "Shared task", "completed": completedAt != nil,
+                "interval_type": "1 Day", "user_id": "test-user",
+                "updated_at": SyncTimestamp.format(completedAt ?? original)
+            ]
+            if let completedAt { row["completed_at"] = SyncTimestamp.format(completedAt) }
+            return try JSONSerialization.data(withJSONObject: [row])
+        }
+
+        let empty = ScriptedTransport.Step.response(200, Data("[]".utf8))
+        let metadata = ScriptedTransport.Step.response(200, Data("{\"user_metadata\":{}}".utf8))
+        let transport = ScriptedTransport([
+            .response(200, try snapshot(completedAt: nil)), empty, empty, empty, metadata,
+            // The Mac commits its completion after the GET. The old row no longer matches.
+            empty,
+            .response(200, try snapshot(completedAt: completed)), empty, empty, empty, metadata
+        ])
+        let manager = SupabaseSyncManager.makeForTesting(context: store.context, transport: transport)
+
+        let conflicted = await manager.testingRunSyncCycle()
+        XCTAssertFalse(conflicted)
+        XCTAssertEqual(task.syncedAt, original, "A rejected write must not acknowledge the phone edit")
+        let update = try XCTUnwrap(transport.requests.first { $0.httpMethod == "PATCH" })
+        let filters = URLComponents(url: try XCTUnwrap(update.url), resolvingAgainstBaseURL: false)?.queryItems
+        XCTAssertTrue(filters?.contains(URLQueryItem(name: "updated_at", value: "eq.\(SyncTimestamp.format(original))")) == true)
+        XCTAssertTrue(filters?.contains(URLQueryItem(name: "completed", value: "eq.false")) == true)
+
+        let reconciled = await manager.testingRunSyncCycle()
+        XCTAssertTrue(reconciled)
+        XCTAssertTrue(task.completed)
+        XCTAssertEqual(task.completedAt, completed)
+        XCTAssertEqual(task.syncedAt, task.updatedAt)
+        XCTAssertEqual(transport.requests.filter { $0.httpMethod == "PATCH" || $0.httpMethod == "POST" }.count, 1)
+    }
+
     func testFailedPullKeepsOfflineEditForNextFullSyncCycle() async throws {
         let store = try TestStore()
         let task = store.addTask("Edited offline", updatedAt: TestTime.now)
